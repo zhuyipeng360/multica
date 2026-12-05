@@ -92,6 +92,19 @@ func browserReadSetup(t *testing.T) (*fakeZcodeBrowserReadProvider, *zcodeClient
 	return p, &zcodeClient{cfg: Config{ZcodeBrowserProvider: p}, stdin: buf}, buf
 }
 
+func TestZcodeBrowserDownloadMediaFollowsCanWrite(t *testing.T) {
+	ro := zcodeReadOnlyBrowserDescriptor(ZcodeBrowser{ID: "chrome-1", Generation: 1, Name: "Chrome"}, true, false)
+	if ro.APISupportOverrides["DomCUAAPI.downloadMedia"] != false {
+		t.Fatalf("readonly downloadMedia: %#v", ro.APISupportOverrides["DomCUAAPI.downloadMedia"])
+	}
+	rw := zcodeReadOnlyBrowserDescriptor(ZcodeBrowser{ID: "koko-1", Generation: 1, Name: "Koko"}, true, true)
+	for _, key := range []string{"DomCUAAPI.click", "DomCUAAPI.downloadMedia", "Tab.goto"} {
+		if rw.APISupportOverrides[key] != true {
+			t.Fatalf("%s must follow canWrite: %#v", key, rw.APISupportOverrides[key])
+		}
+	}
+}
+
 func TestZcodeBrowserClaimAndSnapshot(t *testing.T) {
 	p, c, buf := browserReadSetup(t)
 	list := browserTestResult(t, browserTestRPC(t, c, buf, "interaction/browserList", browserTestScope()))

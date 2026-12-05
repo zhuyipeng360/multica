@@ -168,11 +168,13 @@ type zcodeBrowserDescriptor struct {
 // Empty capabilities alone are insufficient: the ZCode SDK assumes most API
 // members exist by default. Hide control surfaces instead of advertising them.
 //
-// DomCUA write flips (批选一): when canWrite, the following leave false→true:
-//   Tab.goto, DomCUAAPI.click, DomCUAAPI.double_click, DomCUAAPI.keypress,
-//   DomCUAAPI.scroll, DomCUAAPI.type.
+// DomCUA write flips: when canWrite, the following leave false→true:
+//   Tab.goto, DomCUAAPI.click, DomCUAAPI.double_click, DomCUAAPI.downloadMedia,
+//   DomCUAAPI.keypress, DomCUAAPI.scroll, DomCUAAPI.type.
+// DomCUAAPI.downloadMedia is advertised with canWrite because the ZCode SDK
+// maps it to a click on the node (same execute path as DomCUAAPI.click).
 // Still false: Tabs.*, Tab.playwright/cua/recording/back/forward/reload/close,
-// DomCUAAPI.downloadMedia, BrowserRecordingAPI.*.
+// BrowserRecordingAPI.*.
 func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead, canWrite bool) zcodeBrowserDescriptor {
 	return zcodeBrowserDescriptor{
 		ID: b.ID, Generation: b.Generation, Type: "cdp", Name: b.Name,
@@ -208,7 +210,7 @@ func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead, canWrite bool) zcod
 			"DomCUAAPI.get_visible_dom":  canRead,
 			"DomCUAAPI.click":            canWrite,
 			"DomCUAAPI.double_click":     canWrite,
-			"DomCUAAPI.downloadMedia":    false,
+			"DomCUAAPI.downloadMedia":    canWrite,
 			"DomCUAAPI.keypress":         canWrite,
 			"DomCUAAPI.scroll":           canWrite,
 			"DomCUAAPI.type":             canWrite,
