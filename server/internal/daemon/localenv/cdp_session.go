@@ -45,11 +45,12 @@ type CDPElement struct {
 }
 
 type cdpConn struct {
-	ws   *websocket.Conn
-	mu   sync.Mutex
-	next atomic.Int64
+	ws      *websocket.Conn
+	mu      sync.Mutex
+	next    atomic.Int64
 	pending map[int64]chan cdpResponse
 	closed  chan struct{}
+	events  chan cdpEvent // optional; set via enableEvents for download observers
 }
 
 type cdpResponse struct {
@@ -105,10 +106,39 @@ func (c *cdpConn) readLoop() {
 			c.mu.Unlock()
 			return
 		}
-		var msg cdpResponse
-		if json.Unmarshal(data, &msg) != nil || msg.ID == 0 {
+		var envelope struct {
+			ID        int64           `json:"id"`
+			Method    string          `json:"method"`
+			Params    json.RawMessage `json:"params"`
+			SessionID string          `json:"sessionId"`
+			Result    json.RawMessage `json:"result"`
+			Error     *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &envelope) != nil {
 			continue
 		}
+		if envelope.ID == 0 {
+			if envelope.Method == "" {
+				continue
+			}
+			c.mu.Lock()
+			ch := c.events
+			c.mu.Unlock()
+			if ch == nil {
+				continue
+			}
+			ev := cdpEvent{Method: envelope.Method, Params: envelope.Params, SessionID: envelope.SessionID}
+			select {
+			case ch <- ev:
+			default:
+				// Drop when the consumer is not keeping up; download waiters poll the dir too.
+			}
+			continue
+		}
+		msg := cdpResponse{ID: envelope.ID, Result: envelope.Result, Error: envelope.Error}
 		c.mu.Lock()
 		ch := c.pending[msg.ID]
 		delete(c.pending, msg.ID)
@@ -411,20 +441,6 @@ func (d *ChromeDiscovery) CDPClickAt(ctx context.Context, port int, targetID str
 		}
 	}
 	return nil
-}
-
-// CDPClickRef clicks the center of an element previously returned by CDPSnapshotTab.
-func (d *ChromeDiscovery) CDPClickRef(ctx context.Context, port int, targetID, ref string, double bool) error {
-	snap, err := d.CDPSnapshotTab(ctx, port, targetID)
-	if err != nil {
-		return err
-	}
-	for _, e := range snap.Elements {
-		if e.Ref == ref {
-			return d.CDPClickAt(ctx, port, targetID, e.X+e.Width/2, e.Y+e.Height/2, double)
-		}
-	}
-	return fmt.Errorf("%w: unknown ref %s", ErrChromeCDPCommand, ref)
 }
 
 // CDPType inserts text into the focused page.

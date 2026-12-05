@@ -56,6 +56,25 @@ type ZcodeBrowserWritableReporter interface {
 	BrowserWritable(ctx context.Context, browser ZcodeBrowser) bool
 }
 
+// ZcodeBrowserDownloadLanding is a completed Chrome download observed after a
+// DomCUA click / downloadMedia on a download-like control.
+type ZcodeBrowserDownloadLanding struct {
+	Path              string `json:"path"`
+	Bytes             int64  `json:"bytes"`
+	SHA256            string `json:"sha256"`
+	SuggestedFilename string `json:"suggestedFilename,omitempty"`
+	URL               string `json:"url,omitempty"`
+	GUID              string `json:"guid,omitempty"`
+	State             string `json:"state,omitempty"`
+	CompletedAt       string `json:"completedAt,omitempty"`
+}
+
+// ZcodeBrowserDownloadObserver optionally surfaces the last download landing
+// recorded by the CDP Downloads bridge after a write click.
+type ZcodeBrowserDownloadObserver interface {
+	LastDownloadLanding() *ZcodeBrowserDownloadLanding
+}
+
 type ZcodeBrowserViewport struct {
 	Width  int `json:"width"`
 	Height int `json:"height"`
@@ -364,12 +383,13 @@ type zcodeBrowserError struct {
 }
 
 type zcodeBrowserResult struct {
-	OK        bool                  `json:"ok"`
-	UserTabs  *[]ZcodeUserTab       `json:"userTabs,omitempty"`
-	Tab       *ZcodeBrowserTab      `json:"tab,omitempty"`
-	Snapshot  *ZcodeBrowserSnapshot `json:"snapshot,omitempty"`
-	Error     *zcodeBrowserError    `json:"error,omitempty"`
-	ElapsedMS int64                 `json:"elapsedMs"`
+	OK        bool                           `json:"ok"`
+	UserTabs  *[]ZcodeUserTab                `json:"userTabs,omitempty"`
+	Tab       *ZcodeBrowserTab               `json:"tab,omitempty"`
+	Snapshot  *ZcodeBrowserSnapshot          `json:"snapshot,omitempty"`
+	Download  *ZcodeBrowserDownloadLanding   `json:"download,omitempty"`
+	Error     *zcodeBrowserError             `json:"error,omitempty"`
+	ElapsedMS int64                          `json:"elapsedMs"`
 }
 
 type zcodeReadCommand struct {
@@ -435,11 +455,21 @@ func zcodeValidSnapshot(snapshot ZcodeBrowserSnapshot, maxElements *int) bool {
 
 func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 	start := time.Now()
+	provider := c.cfg.ZcodeBrowserProvider
 	fail := func(code, message string) {
 		c.respond(id, zcodeBrowserResult{OK: false, Error: &zcodeBrowserError{Code: code, Message: message}, ElapsedMS: time.Since(start).Milliseconds()})
 	}
-	okResult := func() {
-		c.respond(id, zcodeBrowserResult{OK: true, ElapsedMS: time.Since(start).Milliseconds()})
+	okResult := func(includeDownload bool) {
+		result := zcodeBrowserResult{OK: true, ElapsedMS: time.Since(start).Milliseconds()}
+		if includeDownload {
+			if observer, ok := provider.(ZcodeBrowserDownloadObserver); ok {
+				if landing := observer.LastDownloadLanding(); landing != nil && landing.Path != "" {
+					cp := *landing
+					result.Download = &cp
+				}
+			}
+		}
+		c.respond(id, result)
 	}
 	var params zcodeBrowserExecuteParams
 	if !zcodeDecodeBrowserParams(raw, &params, false) {
@@ -453,7 +483,6 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 		return
 	}
 	isWrite := method == "navigate" || method == "click" || method == "type" || method == "cuaKeypress" || method == "domCuaScroll" || method == "press" || method == "scroll" || method == "fill"
-	provider := c.cfg.ZcodeBrowserProvider
 	readProvider, canRead := provider.(ZcodeBrowserReadProvider)
 	writeProvider, canWrite := provider.(ZcodeBrowserWriteProvider)
 	// Reject write methods before decoding args when the backend cannot write,
@@ -527,7 +556,7 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 				fail("execution_error", message)
 				return
 			}
-			okResult()
+			okResult(writeCommand.Method == "click")
 			return
 		}
 		if method == "claimTab" {

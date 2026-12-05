@@ -241,6 +241,25 @@ func (p *zcodeChromeProvider) Click(ctx context.Context, scope agent.ZcodeBrowse
 	})
 }
 
+// LastDownloadLanding surfaces the CDP Downloads bridge result after a
+// download-like DomCUA click / downloadMedia.
+func (p *zcodeChromeProvider) LastDownloadLanding() *agent.ZcodeBrowserDownloadLanding {
+	l := localenv.LastDownloadLanding()
+	if l == nil || l.Path == "" {
+		return nil
+	}
+	return &agent.ZcodeBrowserDownloadLanding{
+		Path:              l.Path,
+		Bytes:             l.Bytes,
+		SHA256:            l.SHA256,
+		SuggestedFilename: l.SuggestedFilename,
+		URL:               l.URL,
+		GUID:              l.GUID,
+		State:             l.State,
+		CompletedAt:       l.CompletedAt,
+	}
+}
+
 func (p *zcodeChromeProvider) TypeText(ctx context.Context, scope agent.ZcodeBrowserScope, browser agent.ZcodeBrowser, tabID, text string) error {
 	return p.withCDPTab(ctx, scope, browser, tabID, func(d chromeCDPPageDiscovery, port int, original string) error {
 		return d.CDPType(ctx, port, original, text)
