@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -102,6 +103,26 @@ func chromeOwnsListener(ctx context.Context, pid, port int) bool {
 		return false
 	}
 	return chromeLsofOwnsLoopback(string(out), pid, port)
+}
+
+// listUserPIDs enumerates processes owned by the current user so Koko Chrome
+// instances can be rediscovered each round without a sticky port map.
+func listUserPIDs(ctx context.Context) ([]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int, 0, len(procs))
+	for _, p := range procs {
+		pid := int(p.Proc.P_pid)
+		if pid > 0 {
+			out = append(out, pid)
+		}
+	}
+	return out, nil
 }
 
 func chromeLsofOwnsLoopback(out string, pid, port int) bool {

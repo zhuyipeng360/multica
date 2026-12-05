@@ -33,7 +33,7 @@ func (f *fakeClaimDiscovery) SnapshotJXATab(_ context.Context, id, tab string) (
 func TestZcodeChromeClaimScope(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeClaimDiscovery{fakeChromeDiscovery: fakeChromeDiscovery{id: "chrome-one", listID: "chrome-one", tabs: []localenv.ChromeTab{{ID: "101", Title: "Example", URL: "https://example.test/"}}}, source: localenv.ChromeListSourceJXA}
-	p := &zcodeChromeProvider{discovery: f, claims: &chromeClaims{listed: make(map[chromeScopeKey]map[string]bool), claimed: make(map[chromeScopeKey]map[string]string)}}
+	p := &zcodeChromeProvider{discovery: f, claims: newChromeClaims()}
 	s := agent.ZcodeBrowserScope{SessionID: "session-a", WorkspaceKey: "wk", WorkspacePath: "/wk", ClientMode: "desktop-continuous", SessionContext: "live"}
 	b := agent.ZcodeBrowser{ID: "chrome-one", Name: "Chrome"}
 	if _, err := p.ClaimTab(ctx, s, b, "101"); err == nil {

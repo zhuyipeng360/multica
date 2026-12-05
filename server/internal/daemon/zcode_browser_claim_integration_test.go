@@ -24,7 +24,7 @@ func TestZcodeChromeClaimSnapshotReal(t *testing.T) {
 	}
 	t.Setenv("HOME", account.HomeDir)
 	ctx := context.Background()
-	p := &zcodeChromeProvider{discovery: localenv.NewChromeDiscovery(), claims: &chromeClaims{listed: make(map[chromeScopeKey]map[string]bool), claimed: make(map[chromeScopeKey]map[string]string)}}
+	p := &zcodeChromeProvider{discovery: localenv.NewChromeDiscovery(), claims: newChromeClaims()}
 	s := agent.ZcodeBrowserScope{SessionID: "integration-session", WorkspaceKey: "integration", WorkspacePath: "/integration", ClientMode: "desktop-continuous", SessionContext: "live"}
 	browsers, err := p.ListBrowsers(ctx, s)
 	if err != nil || len(browsers) != 1 {

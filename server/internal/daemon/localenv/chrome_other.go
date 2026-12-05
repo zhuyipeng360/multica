@@ -19,3 +19,5 @@ func listChromeTabsJXA(context.Context, int) ([]ChromeTab, error) { return nil, 
 func runChromePageJXA(context.Context, int, string, string) ([]byte, error) {
 	return nil, ErrUnsupported
 }
+
+func listUserPIDs(context.Context) ([]int, error) { return nil, ErrUnsupported }

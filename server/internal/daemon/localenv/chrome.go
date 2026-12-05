@@ -70,15 +70,17 @@ type chromeDependencies struct {
 	active   func(string) (string, error)
 	jxa      func(context.Context, int) ([]ChromeTab, error)
 	jxaPage  func(context.Context, int, string, string) ([]byte, error)
+	listPIDs func(context.Context) ([]int, error)
 	client   *http.Client
 }
 
-// NewChromeDiscovery constructs the standalone, read-only Chrome discovery component.
+// NewChromeDiscovery constructs the Chrome discovery component (System + Koko).
 func NewChromeDiscovery() *ChromeDiscovery {
 	return &ChromeDiscovery{deps: chromeDependencies{
 		home: os.UserHomeDir, hostname: os.Hostname, uid: os.Getuid,
 		readlink: os.Readlink, process: chromeProcessInfo, identity: verifyChromeSignature, listener: chromeOwnsListener,
-		active: readChromeActivePort, jxa: listChromeTabsJXA, jxaPage: runChromePageJXA, client: localChromeHTTPClient(),
+		active: readChromeActivePort, jxa: listChromeTabsJXA, jxaPage: runChromePageJXA, listPIDs: listUserPIDs,
+		client: localChromeHTTPClient(),
 	}}
 }
 

@@ -39,6 +39,23 @@ type ZcodeBrowserReadProvider interface {
 	Snapshot(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID string, options ZcodeBrowserSnapshotOptions) (ZcodeBrowserSnapshot, error)
 }
 
+// ZcodeBrowserWriteProvider is an optional DomCUA write surface (navigate /
+// click / type / keypress / scroll) over a claimed CDP tab. Implementations
+// must re-check scope ownership on every call.
+type ZcodeBrowserWriteProvider interface {
+	Navigate(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID, url string) error
+	Click(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID, ref string, x, y *float64, double bool) error
+	TypeText(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID, text string) error
+	Keypress(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID string, keys []string) error
+	Scroll(ctx context.Context, scope ZcodeBrowserScope, browser ZcodeBrowser, tabID, ref string, scrollX, scrollY float64) error
+}
+
+// ZcodeBrowserWritableReporter optionally reports whether a listed browser
+// currently supports DomCUA writes (typically: live CDP).
+type ZcodeBrowserWritableReporter interface {
+	BrowserWritable(ctx context.Context, browser ZcodeBrowser) bool
+}
+
 type ZcodeBrowserViewport struct {
 	Width  int `json:"width"`
 	Height int `json:"height"`
@@ -150,7 +167,13 @@ type zcodeBrowserDescriptor struct {
 
 // Empty capabilities alone are insufficient: the ZCode SDK assumes most API
 // members exist by default. Hide control surfaces instead of advertising them.
-func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead bool) zcodeBrowserDescriptor {
+//
+// DomCUA write flips (批选一): when canWrite, the following leave false→true:
+//   Tab.goto, DomCUAAPI.click, DomCUAAPI.double_click, DomCUAAPI.keypress,
+//   DomCUAAPI.scroll, DomCUAAPI.type.
+// Still false: Tabs.*, Tab.playwright/cua/recording/back/forward/reload/close,
+// DomCUAAPI.downloadMedia, BrowserRecordingAPI.*.
+func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead, canWrite bool) zcodeBrowserDescriptor {
 	return zcodeBrowserDescriptor{
 		ID: b.ID, Generation: b.Generation, Type: "cdp", Name: b.Name,
 		Capabilities: map[string]any{"browser": []any{}, "tab": []any{}},
@@ -165,7 +188,7 @@ func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead bool) zcodeBrowserDe
 			"BrowserUser.claimTab":       canRead,
 			"BrowserUser.history":        false,
 			"BrowserUser.openTabs":       true,
-			"Tab.goto":                   false,
+			"Tab.goto":                   canWrite,
 			"Tab.back":                   false,
 			"Tab.forward":                false,
 			"Tab.reload":                 false,
@@ -183,12 +206,12 @@ func zcodeReadOnlyBrowserDescriptor(b ZcodeBrowser, canRead bool) zcodeBrowserDe
 			"Tab.dom_cua":                canRead,
 			"Tab.playwright":             false,
 			"DomCUAAPI.get_visible_dom":  canRead,
-			"DomCUAAPI.click":            false,
-			"DomCUAAPI.double_click":     false,
+			"DomCUAAPI.click":            canWrite,
+			"DomCUAAPI.double_click":     canWrite,
 			"DomCUAAPI.downloadMedia":    false,
-			"DomCUAAPI.keypress":         false,
-			"DomCUAAPI.scroll":           false,
-			"DomCUAAPI.type":             false,
+			"DomCUAAPI.keypress":         canWrite,
+			"DomCUAAPI.scroll":           canWrite,
+			"DomCUAAPI.type":             canWrite,
 			"BrowserRecordingAPI.start":  false,
 			"BrowserRecordingAPI.status": false,
 			"BrowserRecordingAPI.cancel": false,
@@ -320,8 +343,14 @@ func (c *zcodeClient) handleBrowserList(id, raw json.RawMessage) {
 			return
 		}
 		_, canRead := provider.(ZcodeBrowserReadProvider)
+		_, canWriteProvider := provider.(ZcodeBrowserWriteProvider)
+		writableReporter, hasWritable := provider.(ZcodeBrowserWritableReporter)
 		for _, browser := range browsers {
-			result = append(result, zcodeReadOnlyBrowserDescriptor(browser, canRead))
+			canWrite := canRead && canWriteProvider
+			if canWrite && hasWritable {
+				canWrite = writableReporter.BrowserWritable(c.browserContext(), browser)
+			}
+			result = append(result, zcodeReadOnlyBrowserDescriptor(browser, canRead, canWrite))
 		}
 	}
 	c.respond(id, map[string]any{"browsers": result})
@@ -407,6 +436,9 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 	fail := func(code, message string) {
 		c.respond(id, zcodeBrowserResult{OK: false, Error: &zcodeBrowserError{Code: code, Message: message}, ElapsedMS: time.Since(start).Milliseconds()})
 	}
+	okResult := func() {
+		c.respond(id, zcodeBrowserResult{OK: true, ElapsedMS: time.Since(start).Milliseconds()})
+	}
 	var params zcodeBrowserExecuteParams
 	if !zcodeDecodeBrowserParams(raw, &params, false) {
 		c.respondError(id, -32602, "invalid browser execute parameters")
@@ -418,7 +450,18 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 		c.respondError(id, -32602, "invalid browser command")
 		return
 	}
+	isWrite := method == "navigate" || method == "click" || method == "type" || method == "cuaKeypress" || method == "domCuaScroll" || method == "press" || method == "scroll" || method == "fill"
+	provider := c.cfg.ZcodeBrowserProvider
+	readProvider, canRead := provider.(ZcodeBrowserReadProvider)
+	writeProvider, canWrite := provider.(ZcodeBrowserWriteProvider)
+	// Reject write methods before decoding args when the backend cannot write,
+	// matching the historical "capability_unsupported before provider access" contract.
+	if isWrite && (provider == nil || !canWrite) {
+		fail("capability_unsupported", "browser command is not supported")
+		return
+	}
 	var readCommand zcodeReadCommand
+	var writeCommand zcodeWriteCommand
 	switch method {
 	case "listUserTabs":
 		if len(command) != 1 {
@@ -436,16 +479,21 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 			fail("capability_unsupported", "hidden DOM is not supported")
 			return
 		}
+	case "navigate", "click", "type", "cuaKeypress", "domCuaScroll", "press", "scroll", "fill":
+		var valid bool
+		writeCommand, valid = zcodeDecodeWriteCommand(command, method)
+		if !valid {
+			c.respondError(id, -32602, "invalid browser command")
+			return
+		}
 	default:
 		fail("capability_unsupported", "browser command is not supported")
 		return
 	}
-	provider := c.cfg.ZcodeBrowserProvider
 	if provider == nil || params.BrowserID == "" || params.BrowserGeneration == nil || params.ControlScopeID != "" {
 		fail("backend_unavailable", "browser backend is unavailable")
 		return
 	}
-	readProvider, canRead := provider.(ZcodeBrowserReadProvider)
 	if method != "listUserTabs" && !canRead {
 		fail("capability_unsupported", "browser command is not supported")
 		return
@@ -460,6 +508,25 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 	for _, browser := range browsers {
 		if browser.ID != params.BrowserID || browser.Generation != *params.BrowserGeneration {
 			continue
+		}
+		if isWrite {
+			if reporter, ok := provider.(ZcodeBrowserWritableReporter); ok && !reporter.BrowserWritable(c.browserContext(), browser) {
+				fail("capability_unsupported", "browser write requires CDP")
+				return
+			}
+			if err := c.executeBrowserWrite(writeProvider, params.ZcodeBrowserScope, browser, writeCommand); err != nil {
+				message := "failed to execute browser write"
+				if errors.Is(err, ErrBrowserAutomationDenied) {
+					message = ErrBrowserAutomationDenied.Error()
+				}
+				if errors.Is(err, ErrBrowserExited) {
+					message = ErrBrowserExited.Error()
+				}
+				fail("execution_error", message)
+				return
+			}
+			okResult()
+			return
 		}
 		if method == "claimTab" {
 			tab, err := readProvider.ClaimTab(c.browserContext(), params.ZcodeBrowserScope, browser, readCommand.TabID)
@@ -518,4 +585,177 @@ func (c *zcodeClient) handleBrowserExecute(id, raw json.RawMessage) {
 		return
 	}
 	fail("backend_unavailable", "browser backend is unavailable")
+}
+
+type zcodeWriteCommand struct {
+	Method    string
+	TabID     string
+	URL       string
+	Ref       string
+	Text      string
+	Value     string
+	Key       string
+	Keys      []string
+	X         *float64
+	Y         *float64
+	ScrollX   float64
+	ScrollY   float64
+	NodeID    string
+	Double    bool
+	HasScroll bool
+}
+
+func zcodeDecodeWriteCommand(fields map[string]json.RawMessage, method string) (zcodeWriteCommand, bool) {
+	var command zcodeWriteCommand
+	command.Method = method
+	allowed := map[string]bool{"method": true, "tabId": true}
+	switch method {
+	case "navigate":
+		allowed["url"] = true
+	case "click":
+		allowed["ref"] = true
+		allowed["x"] = true
+		allowed["y"] = true
+		allowed["button"] = true
+		allowed["doubleClick"] = true
+		allowed["modifiers"] = true
+	case "type":
+		allowed["ref"] = true
+		allowed["text"] = true
+	case "fill":
+		allowed["ref"] = true
+		allowed["value"] = true
+	case "press":
+		allowed["key"] = true
+		allowed["ref"] = true
+		allowed["modifiers"] = true
+	case "cuaKeypress":
+		allowed["keys"] = true
+	case "scroll":
+		allowed["ref"] = true
+		allowed["x"] = true
+		allowed["y"] = true
+	case "domCuaScroll":
+		allowed["nodeId"] = true
+		allowed["scrollX"] = true
+		allowed["scrollY"] = true
+	default:
+		return command, false
+	}
+	for key, value := range fields {
+		if !allowed[key] || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return command, false
+		}
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return command, false
+	}
+	var raw struct {
+		TabID       string   `json:"tabId"`
+		URL         string   `json:"url"`
+		Ref         string   `json:"ref"`
+		Text        string   `json:"text"`
+		Value       string   `json:"value"`
+		Key         string   `json:"key"`
+		Keys        []string `json:"keys"`
+		X           *float64 `json:"x"`
+		Y           *float64 `json:"y"`
+		ScrollX     *float64 `json:"scrollX"`
+		ScrollY     *float64 `json:"scrollY"`
+		NodeID      string   `json:"nodeId"`
+		DoubleClick *bool    `json:"doubleClick"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return command, false
+	}
+	if strings.TrimSpace(raw.TabID) == "" || raw.TabID != strings.TrimSpace(raw.TabID) {
+		return command, false
+	}
+	command.TabID = raw.TabID
+	command.URL = raw.URL
+	command.Ref = raw.Ref
+	command.Text = raw.Text
+	command.Value = raw.Value
+	command.Key = raw.Key
+	command.Keys = raw.Keys
+	command.X = raw.X
+	command.Y = raw.Y
+	command.NodeID = raw.NodeID
+	if raw.DoubleClick != nil {
+		command.Double = *raw.DoubleClick
+	}
+	switch method {
+	case "navigate":
+		if strings.TrimSpace(command.URL) == "" {
+			return command, false
+		}
+	case "click":
+		if command.Ref == "" && (command.X == nil || command.Y == nil) {
+			return command, false
+		}
+	case "type":
+		// text may be empty; schema only requires the field present via decode.
+	case "fill":
+		if command.Ref == "" {
+			return command, false
+		}
+	case "press":
+		if strings.TrimSpace(command.Key) == "" {
+			return command, false
+		}
+	case "cuaKeypress":
+		if len(command.Keys) == 0 {
+			return command, false
+		}
+	case "scroll":
+		command.HasScroll = true
+		if raw.X != nil {
+			command.ScrollX = *raw.X
+		}
+		if raw.Y != nil {
+			command.ScrollY = *raw.Y
+		}
+	case "domCuaScroll":
+		if raw.ScrollX == nil || raw.ScrollY == nil {
+			return command, false
+		}
+		command.HasScroll = true
+		command.ScrollX = *raw.ScrollX
+		command.ScrollY = *raw.ScrollY
+		if command.NodeID != "" {
+			command.Ref = command.NodeID
+		}
+	}
+	return command, true
+}
+
+func (c *zcodeClient) executeBrowserWrite(provider ZcodeBrowserWriteProvider, scope ZcodeBrowserScope, browser ZcodeBrowser, cmd zcodeWriteCommand) error {
+	ctx := c.browserContext()
+	switch cmd.Method {
+	case "navigate":
+		return provider.Navigate(ctx, scope, browser, cmd.TabID, cmd.URL)
+	case "click":
+		return provider.Click(ctx, scope, browser, cmd.TabID, cmd.Ref, cmd.X, cmd.Y, cmd.Double)
+	case "type":
+		if cmd.Ref != "" {
+			if err := provider.Click(ctx, scope, browser, cmd.TabID, cmd.Ref, nil, nil, false); err != nil {
+				return err
+			}
+		}
+		return provider.TypeText(ctx, scope, browser, cmd.TabID, cmd.Text)
+	case "fill":
+		if err := provider.Click(ctx, scope, browser, cmd.TabID, cmd.Ref, nil, nil, false); err != nil {
+			return err
+		}
+		return provider.TypeText(ctx, scope, browser, cmd.TabID, cmd.Value)
+	case "press":
+		return provider.Keypress(ctx, scope, browser, cmd.TabID, []string{cmd.Key})
+	case "cuaKeypress":
+		return provider.Keypress(ctx, scope, browser, cmd.TabID, cmd.Keys)
+	case "scroll", "domCuaScroll":
+		return provider.Scroll(ctx, scope, browser, cmd.TabID, cmd.Ref, cmd.ScrollX, cmd.ScrollY)
+	default:
+		return errors.New("unsupported write command")
+	}
 }
