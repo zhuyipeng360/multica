@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,9 +112,15 @@ func (c *cdpConn) nextEvent(ctx context.Context) (cdpEvent, bool) {
 	}
 }
 
+// errDownloadNotObserved means the click was dispatched but no completed
+// download file was seen under the watched directories within the wait window.
+var errDownloadNotObserved = errors.New("download not observed")
+
 // CDPClickRef clicks ref and, when the control looks like a download action,
-// arms Browser.setDownloadBehavior, waits for a completed download, and records
-// the landing under KokoDownloadsDir (and LastDownloadLanding).
+// arms Browser.setDownloadBehavior (steered to ~/Downloads), waits briefly for
+// a completed download, and records the landing (LastDownloadLanding +
+// ~/.multica/koko-downloads/last-download.json). Observation timeout does not
+// fail the click — DomCUA downloadMedia must stay a successful click.
 func (d *ChromeDiscovery) CDPClickRef(ctx context.Context, port int, targetID, ref string, double bool) error {
 	snap, err := d.CDPSnapshotTab(ctx, port, targetID)
 	if err != nil {
@@ -134,18 +141,27 @@ func (d *ChromeDiscovery) CDPClickRef(ctx context.Context, port int, targetID, r
 		return d.CDPClickAt(ctx, port, targetID, x, y, double)
 	}
 	_, err = d.CDPClickRefAwaitDownload(ctx, port, targetID, *el, double)
+	if err != nil && errors.Is(err, errDownloadNotObserved) {
+		return nil
+	}
 	return err
 }
 
 // CDPClickRefAwaitDownload clicks a known download-like element and waits for
-// Browser.downloadProgress state=completed (or a file to appear in the steered dir).
+// Browser.downloadProgress state=completed (or a new file under ~/Downloads).
 func (d *ChromeDiscovery) CDPClickRefAwaitDownload(ctx context.Context, port int, targetID string, el CDPElement, double bool) (*CDPDownloadLanding, error) {
-	dir, err := ensureKokoDownloadsDir()
+	metaDir, err := ensureKokoDownloadsDir()
 	if err != nil {
 		return nil, err
 	}
+	// Steer Chrome to the user's Downloads directory — the proven proxy-3 /
+	// host mapping. A custom ~/.multica/koko-downloads path previously made
+	// Coupang's download click produce no browser download and no OK dialog.
 	userDownloads := filepath.Join(userHomeDir(), "Downloads")
-	beforeKoko, _ := os.ReadDir(dir)
+	if err := os.MkdirAll(userDownloads, 0o755); err != nil {
+		return nil, err
+	}
+	beforeKoko, _ := os.ReadDir(metaDir)
 	beforeUser, _ := os.ReadDir(userDownloads)
 	clearDownloadLanding()
 
@@ -162,16 +178,12 @@ func (d *ChromeDiscovery) CDPClickRefAwaitDownload(ctx context.Context, port int
 	if err != nil {
 		return nil, err
 	}
-	// Prefer Browser-domain download events (Chrome 106+); fall back to dir watch.
+	// Browser-domain only. Do not call Page.setDownloadBehavior — it is
+	// deprecated and can interfere with the page's own download UX.
 	_, _ = conn.call(ctx, "Browser.setDownloadBehavior", map[string]any{
 		"behavior":      "allow",
-		"downloadPath":  dir,
+		"downloadPath":  userDownloads,
 		"eventsEnabled": true,
-	})
-	// Older Chrome / Page-domain fallback (ignored when unsupported).
-	_, _ = conn.sessionCall(ctx, sessionID, "Page.setDownloadBehavior", map[string]any{
-		"behavior":     "allow",
-		"downloadPath": dir,
 	})
 
 	count := 1
@@ -190,7 +202,7 @@ func (d *ChromeDiscovery) CDPClickRefAwaitDownload(ctx context.Context, port int
 		}
 	}
 
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var begin struct {
 		GUID              string `json:"guid"`
 		URL               string `json:"url"`
@@ -222,17 +234,17 @@ func (d *ChromeDiscovery) CDPClickRefAwaitDownload(ctx context.Context, port int
 				}
 			}
 		}
-		if landing := observeLanding(dir, beforeKoko, userDownloads, beforeUser, begin); landing != nil {
+		if landing := observeLanding(metaDir, beforeKoko, userDownloads, beforeUser, begin); landing != nil {
 			recordDownloadLanding(landing)
 			return landing, nil
 		}
 		if gotComplete {
-			if landing := observeLanding(dir, beforeKoko, userDownloads, beforeUser, begin); landing != nil {
+			if landing := observeLanding(metaDir, beforeKoko, userDownloads, beforeUser, begin); landing != nil {
 				recordDownloadLanding(landing)
 				return landing, nil
 			}
 			if gotBegin && begin.SuggestedFilename != "" {
-				for _, base := range []string{dir, userDownloads} {
+				for _, base := range []string{userDownloads, metaDir} {
 					candidate := filepath.Join(base, begin.SuggestedFilename)
 					if landing := fileLandingFromPath(candidate, begin.GUID, begin.URL, begin.SuggestedFilename); landing != nil {
 						recordDownloadLanding(landing)
@@ -245,7 +257,7 @@ func (d *ChromeDiscovery) CDPClickRefAwaitDownload(ctx context.Context, port int
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
-	return nil, fmt.Errorf("%w: download did not complete under %s (or ~/Downloads)", ErrChromeCDPCommand, dir)
+	return nil, fmt.Errorf("%w under %s", errDownloadNotObserved, userDownloads)
 }
 
 func userHomeDir() string {
